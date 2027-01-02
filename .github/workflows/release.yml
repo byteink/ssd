@@ -28,11 +28,34 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
 
-      - name: Run GoReleaser
+      - name: Set up GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
           version: latest
-          args: release --clean
+          install-only: true
+
+      - name: Check release configuration
+        run: goreleaser check
+
+      - name: Publish SSD
+        run: goreleaser release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+
+      - name: Read published assets
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: gh api "repos/byteink/ssd/releases/tags/$GITHUB_REF_NAME" > dist/release.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update Homebrew formula
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          formula=repos/byteink/homebrew-tap/contents/Formula/ssd.rb
+          gh api "$formula?ref=main" > dist/current.json
+          go run ./internal/homebrew > dist/update.json
+          if [ -s dist/update.json ]; then
+            gh api --method PUT "$formula" --input dist/update.json --silent
+          fi

@@ -82,14 +82,14 @@ cross-compile `build` matrix.
 
 ## Release
 
-Uses goreleaser. Version is injected via ldflags (`-X main.version={{.Version}}`).
+GoReleaser injects the version with `-X main.version={{.Version}}`. Release from a clean checkout with `/dist/` ignored.
+Run `go mod tidy -diff`, `goreleaser check` and `make test-all` before tagging. All unit, integration and full-fidelity e2e tests must pass.
+Run `goreleaser release --snapshot --clean` locally and verify clean matching Git stamps on each binary.
 
-**Gate**: run `make test-all` first — unit + integration + full-fidelity e2e
-must all be green before tagging. A red test anywhere blocks the release.
+The stable release workflow verifies four published GitHub archive digests against local archives before updating existing `Formula/ssd.rb` using the tap token.
 
 ```bash
-make test-all                           # Release gate — must be fully green
-goreleaser release --snapshot --clean   # Test release locally
+brew update && brew upgrade byteink/tap/ssd && ssd version
 ```
 
 ## Project Structure
@@ -1089,7 +1089,7 @@ ssd skill                             # Interactive agent selection
 ssd skill --path <dir>                # Symlink skill dir to custom path
 ```
 
-Symlinks the bundled skill directory into your coding agent's skills folder. After `brew install ssd`, the skill lives at `$(brew --prefix)/share/ssd/skill/`. The symlink ensures the skill auto-updates on `brew upgrade`.
+Symlinks the bundled skill directory into your coding agent's skills folder. After `brew install byteink/tap/ssd`, the skill lives at `$(brew --prefix)/share/ssd/skill/`. After upgrading, run `ssd skill` again if the symlink points to an older Cellar version.
 
 ### Completion
 ```bash

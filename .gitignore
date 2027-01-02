@@ -10,6 +10,9 @@ verify_interface
 # Test binary
 *.test
 
+# GoReleaser writes metadata before Go records the Git status.
+/dist/
+
 # Output of the go coverage tool
 *.out
 

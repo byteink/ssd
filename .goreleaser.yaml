@@ -2,7 +2,7 @@ version: 2
 
 before:
   hooks:
-    - go mod tidy
+    - go mod tidy -diff
 
 builds:
   - env:
@@ -16,10 +16,15 @@ builds:
       - arm64
     ldflags:
       - -s -w -X main.version={{.Version}}
+    flags:
+      - -buildvcs=true
+    hooks:
+      post:
+        - sh .github/check-build.sh "{{ .Path }}" "{{ .FullCommit }}"
     binary: ssd
 
 archives:
-  - format: tar.gz
+  - formats: [tar.gz]
     name_template: >-
       {{ .ProjectName }}_
       {{- title .Os }}_
@@ -31,7 +36,7 @@ archives:
         dst: skill
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
 
 checksum:
   name_template: 'checksums.txt'
@@ -45,22 +50,6 @@ changelog:
       - '^chore:'
       - Merge pull request
       - Merge branch
-
-brews:
-  - name: ssd
-    repository:
-      owner: byteink
-      name: homebrew-tap
-      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-    directory: Formula
-    homepage: https://github.com/byteink/ssd
-    description: Agentless remote deployment tool for Docker Compose stacks
-    license: MIT
-    install: |
-      bin.install "ssd"
-      (share/"ssd").install "skill"
-    test: |
-      system "#{bin}/ssd", "version"
 
 nfpms:
   - package_name: ssd

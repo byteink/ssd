@@ -774,13 +774,13 @@ make test-all          # Unit + integration + full e2e (the release gate)
 Host Docker runs the throwaway integration and docker-in-docker e2e sandboxes.
 The SSH fixtures bind one ephemeral IPv4 loopback port. The e2e sandbox uses a
 private Unix socket for its Docker daemon. `make test-all` runs unit, integration and full Compose rollout tests.
-Run the fast recreate path with `make test-e2e` separately. Real K3s verification
-also runs separately in an isolated environment.
-
+Run the fast recreate path with `make test-e2e` separately. Real K3s verification also runs separately in an isolated environment.
 Full e2e logs the rollout plugin SHA-256. `TestE2E_TargetedDeployIsolation`
-upgrades web with a backend env change and verifies the replacement web, unchanged
-backend, hook order, stopped dependency and invalid sibling tag. The CLI test
-using fake SSH is separate. The whole release gate must be green before release.
+upgrades web with a backend env change and verifies the replacement web, unchanged backend, hook order, stopped dependency and invalid sibling tag.
+The CLI test using fake SSH is separate. All release gate tests must pass before tagging.
+
+Release from a clean checkout with `/dist/` ignored. Run `go mod tidy -diff`, `goreleaser check`, `make test-all` and `goreleaser release --snapshot --clean`.
+Verify clean matching Git stamps on each binary. The stable release workflow verifies four published GitHub archive digests against local archives before updating existing `Formula/ssd.rb` using the tap token.
 
 ## Claude Code Skill
 
@@ -792,7 +792,7 @@ ssd ships with a [Claude Code](https://docs.anthropic.com/en/docs/claude-code) s
 ssd skill
 ```
 
-This symlinks the bundled skill directory into `~/.claude/skills/ssd`. The skill auto-updates whenever you run `brew upgrade ssd`.
+This symlinks the bundled skill directory into `~/.claude/skills/ssd`. Upgrade with `brew update && brew upgrade byteink/tap/ssd && ssd version`. Run `ssd skill` again if the symlink points to an older Cellar version.
 
 ### Usage
 
