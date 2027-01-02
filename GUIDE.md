@@ -227,7 +227,12 @@ ssd deploy app
 ```
 
 - Versions auto-increment (parsed from `compose.yaml`)
-- Dependencies start first if not already running
+- A targeted deploy checks unselected direct and transitive dependencies before
+  builds. Compose rechecks explicit healthy and completed conditions at start
+  for both strategies. It checks running state,
+  `service_healthy` health and `service_completed_successfully` exit codes as
+  configured. Starting health checks can take up to two minutes. K3s checks the
+  Running phase. Select dependencies explicitly or deploy all to bring them up
 - A lock file prevents concurrent deploys to the same stack
 - Only committed code ships: the sync is `git archive HEAD`. Uncommitted tracked
   changes are left behind — `require_clean: true` turns that into an abort

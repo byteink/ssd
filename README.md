@@ -529,7 +529,7 @@ ssd init -s myserver          # Non-interactive with flags
 
 ### Deployment
 ```bash
-ssd deploy|up|update [svc...] # Deploy service(s) (all if omitted; comma/space subset; pulls in missing deps)
+ssd deploy|up|update [svc...] # Deploy named services, or all if omitted
 ssd down [service]            # Stop services (or all if omitted)
 ssd rm [service]              # Permanently remove services (or entire stack)
 ssd restart <service>         # Restart without rebuilding
@@ -583,14 +583,25 @@ ssd scale worker 0    # scale down to zero
 **Deploy behavior:**
 - `deploy`, `up`, and `update` are aliases
 - With no argument, deploys all services; images build alphabetically, then
-  services start in **dependency order** (`depends_on`) so a dependency is
-  Ready before a dependent whose readiness probe needs it
-- With one or more service names (`ssd update web,api`), deploys those plus any
-  of their `depends_on` dependencies **not already running** — so updating one
-  service never fails because its DB was never started. Deps already running
-  are left untouched; auto-included ones are printed first
-- Example: `ssd deploy api` also starts `db` if `api` depends on it and `db`
-  isn't up yet
+  services start in **dependency order** (`depends_on`). A recreate start does
+  not guarantee readiness before the next service starts
+- With one or more service names (`ssd update web,api`), deploys only those
+  services. Unselected direct and transitive dependencies must satisfy their
+  conditions before builds. Compose rechecks explicit healthy and completed
+  conditions at start for both strategies.
+  Compose requires ordinary dependencies to be running, every container on a
+  `service_healthy` edge to be running and healthy, and exited containers on a
+  `service_completed_successfully` edge to have an explicit zero exit code.
+  Starting health checks can take up to two minutes. K3s checks the Running phase.
+  Missing dependencies or failed checks stop the deploy. Name dependencies
+  explicitly or deploy all services to bring them up
+- Compose recreate uses `--no-deps`. Compose rollout uses a temporary override
+  to isolate the target and verifies the resolved target before rollout
+- The full manifest is regenerated for every deploy. A failure to read an
+  existing manifest or preserve a safe image version for an existing built
+  sibling stops the deploy. A first deploy can initialize the manifest. Select
+  all locally built services when creating a missing stack
+- Configured environment files are still uploaded for all services
 
 ### Configuration
 ```bash
@@ -682,6 +693,9 @@ services:
 - Default retention is **2** (current + rollback target).
 - Minimum is **1**; `0` disables auto cleanup on deploy.
 - Per-deploy cleanup is **warn-only** — it never fails a deploy.
+- Automatic and manual tag cleanup skip deletion when the manifest cannot be
+  read or the current version is nonpositive. Retention follows the disk
+  manifest and does not establish the running pod image.
 
 **Manual prune:**
 
@@ -757,9 +771,16 @@ make test-e2e-full     # Full-fidelity rollout deploy — run before a release
 make test-all          # Unit + integration + full e2e (the release gate)
 ```
 
-Tests never touch your host Docker: integration and e2e tiers run everything
-inside throwaway containers (e2e uses a docker-in-docker sandbox), torn down
-automatically. The whole suite must be green before any release.
+Host Docker runs the throwaway integration and docker-in-docker e2e sandboxes.
+The SSH fixtures bind one ephemeral IPv4 loopback port. The e2e sandbox uses a
+private Unix socket for its Docker daemon. `make test-all` runs unit, integration and full Compose rollout tests.
+Run the fast recreate path with `make test-e2e` separately. Real K3s verification
+also runs separately in an isolated environment.
+
+Full e2e logs the rollout plugin SHA-256. `TestE2E_TargetedDeployIsolation`
+upgrades web with a backend env change and verifies the replacement web, unchanged
+backend, hook order, stopped dependency and invalid sibling tag. The CLI test
+using fake SSH is separate. The whole release gate must be green before release.
 
 ## Claude Code Skill
 

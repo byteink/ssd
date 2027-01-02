@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
@@ -31,109 +34,99 @@ type SSHContainer struct {
 func StartSSHContainer(ctx context.Context, t *testing.T) (*SSHContainer, error) {
 	t.Helper()
 
-	// Create temporary directory for SSH keys
-	tmpDir, err := os.MkdirTemp("", "ssd-test-*")
+	fixture, pubKey, err := newSSHFixture(ctx, "testuser")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create temp dir: %w", err)
+		return nil, err
 	}
-
-	// Generate test SSH key pair
-	keyPath := filepath.Join(tmpDir, "test_key")
-	pubKeyPath := keyPath + ".pub"
-
-	// Generate key using ssh-keygen
-	cmd := exec.Command("ssh-keygen", "-t", "ed25519", "-f", keyPath, "-N", "", "-q")
-	if err := cmd.Run(); err != nil {
-		if cleanupErr := os.RemoveAll(tmpDir); cleanupErr != nil {
-			log.Printf("failed to cleanup temp dir: %v", cleanupErr)
-		}
-		return nil, fmt.Errorf("failed to generate SSH key: %w", err)
-	}
-
-	pubKey, err := os.ReadFile(pubKeyPath)
-	if err != nil {
-		if cleanupErr := os.RemoveAll(tmpDir); cleanupErr != nil {
-			log.Printf("failed to cleanup temp dir: %v", cleanupErr)
-		}
-		return nil, fmt.Errorf("failed to read public key: %w", err)
-	}
-
 	req := testcontainers.ContainerRequest{
-		Image:        "linuxserver/openssh-server:latest",
-		ExposedPorts: []string{"2222/tcp"},
+		Image:              "linuxserver/openssh-server:latest",
+		ExposedPorts:       []string{"2222/tcp"},
+		HostConfigModifier: sshHostConfig("2222/tcp", false),
 		Env: map[string]string{
 			"PUID":            "1000",
 			"PGID":            "1000",
 			"TZ":              "UTC",
-			"USER_NAME":       "testuser",
+			"USER_NAME":       fixture.User,
 			"PUBLIC_KEY":      string(pubKey),
 			"SUDO_ACCESS":     "true",
 			"PASSWORD_ACCESS": "false",
 		},
 		WaitingFor: wait.ForListeningPort("2222/tcp").WithStartupTimeout(120 * time.Second),
-		LifecycleHooks: []testcontainers.ContainerLifecycleHooks{
-			{
-				PostStarts: []testcontainers.ContainerHook{
-					func(ctx context.Context, container testcontainers.Container) error {
-						// Install rsync for rsync integration tests
-						exitCode, _, err := container.Exec(ctx, []string{"apk", "add", "--no-cache", "rsync"})
-						if err != nil {
-							return fmt.Errorf("failed to install rsync: %w", err)
-						}
-						if exitCode != 0 {
-							return fmt.Errorf("failed to install rsync: exit code %d", exitCode)
-						}
-						return nil
-					},
-				},
-			},
-		},
 	}
 
+	sandbox, err := fixture.start(ctx, req, "2222")
+	if err != nil {
+		return nil, err
+	}
+	// The OpenSSH image provisions the user after opening the port.
+	time.Sleep(3 * time.Second)
+	return sandbox, nil
+}
+
+// Only the local test client needs SSH. Request one IPv4 mapping instead of
+// Docker's default wildcard bindings on both address families.
+func sshHostConfig(port string, privileged bool) func(*container.HostConfig) {
+	return func(host *container.HostConfig) {
+		host.Privileged = privileged
+		host.PortBindings = network.PortMap{
+			network.MustParsePort(port): {{HostIP: netip.AddrFrom4([4]byte{127, 0, 0, 1}), HostPort: "0"}},
+		}
+	}
+}
+
+func newSSHFixture(ctx context.Context, user string) (*SSHContainer, []byte, error) {
+	// Create temporary directory for SSH keys
+	tmpDir, err := os.MkdirTemp("", "ssd-test-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to create temp dir: %w", err)
+	}
+
+	fixture := &SSHContainer{User: user, tmpDir: tmpDir}
+	fixture.KeyPath = filepath.Join(tmpDir, "test_key")
+	pubKeyPath := fixture.KeyPath + ".pub"
+
+	// Generate key using ssh-keygen
+	cmd := exec.Command("ssh-keygen", "-t", "ed25519", "-f", fixture.KeyPath, "-N", "", "-q")
+	if err := cmd.Run(); err != nil {
+		fixture.Cleanup(ctx)
+		return nil, nil, fmt.Errorf("failed to generate SSH key: %w", err)
+	}
+
+	pubKey, err := os.ReadFile(pubKeyPath)
+	if err != nil {
+		fixture.Cleanup(ctx)
+		return nil, nil, fmt.Errorf("failed to read public key: %w", err)
+	}
+
+	return fixture, pubKey, nil
+}
+
+func (fixture *SSHContainer) start(ctx context.Context, req testcontainers.ContainerRequest, sshPort string) (*SSHContainer, error) {
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: req,
 		Started:          true,
 	})
+	fixture.Container = container
 	if err != nil {
-		if cleanupErr := os.RemoveAll(tmpDir); cleanupErr != nil {
-			log.Printf("failed to cleanup temp dir: %v", cleanupErr)
-		}
+		fixture.Cleanup(ctx)
 		return nil, fmt.Errorf("failed to start container: %w", err)
 	}
 
 	host, err := container.Host(ctx)
 	if err != nil {
-		if termErr := container.Terminate(ctx); termErr != nil {
-			log.Printf("failed to terminate container: %v", termErr)
-		}
-		if cleanupErr := os.RemoveAll(tmpDir); cleanupErr != nil {
-			log.Printf("failed to cleanup temp dir: %v", cleanupErr)
-		}
+		fixture.Cleanup(ctx)
 		return nil, fmt.Errorf("failed to get container host: %w", err)
 	}
 
-	port, err := container.MappedPort(ctx, "2222")
+	port, err := container.MappedPort(ctx, sshPort)
 	if err != nil {
-		if termErr := container.Terminate(ctx); termErr != nil {
-			log.Printf("failed to terminate container: %v", termErr)
-		}
-		if cleanupErr := os.RemoveAll(tmpDir); cleanupErr != nil {
-			log.Printf("failed to cleanup temp dir: %v", cleanupErr)
-		}
+		fixture.Cleanup(ctx)
 		return nil, fmt.Errorf("failed to get mapped port: %w", err)
 	}
 
-	// Wait a bit for SSH to be fully ready
-	time.Sleep(3 * time.Second)
-
-	return &SSHContainer{
-		Container: container,
-		Host:      host,
-		Port:      port.Port(),
-		User:      "testuser",
-		KeyPath:   keyPath,
-		tmpDir:    tmpDir,
-	}, nil
+	fixture.Host = host
+	fixture.Port = port.Port()
+	return fixture, nil
 }
 
 // SSHCommand returns a configured SSH command for this container
@@ -279,44 +272,22 @@ func (e *SSHConfigExecutor) injectSSHConfig(name string, args []string) []string
 func StartSSHDockerContainer(ctx context.Context, t *testing.T) (*SSHContainer, error) {
 	t.Helper()
 
-	// Create temporary directory for SSH keys
-	tmpDir, err := os.MkdirTemp("", "ssd-test-*")
+	fixture, pubKey, err := newSSHFixture(ctx, "root")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create temp dir: %w", err)
+		return nil, err
 	}
+	return fixture.start(ctx, dockerSandboxRequest(pubKey), "22")
+}
 
-	// Generate test SSH key pair
-	keyPath := filepath.Join(tmpDir, "test_key")
-	pubKeyPath := keyPath + ".pub"
-
-	// Generate key using ssh-keygen
-	cmd := exec.Command("ssh-keygen", "-t", "ed25519", "-f", keyPath, "-N", "", "-q")
-	if err := cmd.Run(); err != nil {
-		if cleanupErr := os.RemoveAll(tmpDir); cleanupErr != nil {
-			log.Printf("failed to cleanup temp dir: %v", cleanupErr)
-		}
-		return nil, fmt.Errorf("failed to generate SSH key: %w", err)
-	}
-
-	pubKey, err := os.ReadFile(pubKeyPath)
-	if err != nil {
-		if cleanupErr := os.RemoveAll(tmpDir); cleanupErr != nil {
-			log.Printf("failed to cleanup temp dir: %v", cleanupErr)
-		}
-		return nil, fmt.Errorf("failed to read public key: %w", err)
-	}
-
+func dockerSandboxRequest(pubKey []byte) testcontainers.ContainerRequest {
 	// Use docker:dind with SSH server installed via lifecycle hooks
-	req := testcontainers.ContainerRequest{
-		Image:        "docker:dind",
-		ExposedPorts: []string{"22/tcp", "2375/tcp"},
-		Privileged:   true,
-		Env: map[string]string{
-			"DOCKER_TLS_CERTDIR": "", // Disable TLS for simplicity in tests
-		},
-		WaitingFor: wait.ForAll(
-			wait.ForListeningPort("2375/tcp").WithStartupTimeout(120 * time.Second),
-		),
+	return testcontainers.ContainerRequest{
+		Image:              "docker:dind",
+		ExposedPorts:       []string{"22/tcp"},
+		HostConfigModifier: sshHostConfig("22/tcp", true),
+		Cmd:                []string{"dockerd", "--host=unix:///var/run/docker.sock"},
+		Env:                map[string]string{"DOCKER_HOST": "unix:///var/run/docker.sock"},
+		WaitingFor:         wait.ForExec([]string{"docker", "info"}).WithStartupTimeout(120 * time.Second),
 		LifecycleHooks: []testcontainers.ContainerLifecycleHooks{
 			{
 				PostStarts: []testcontainers.ContainerHook{
@@ -348,49 +319,4 @@ func StartSSHDockerContainer(ctx context.Context, t *testing.T) (*SSHContainer, 
 			},
 		},
 	}
-
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
-	if err != nil {
-		if cleanupErr := os.RemoveAll(tmpDir); cleanupErr != nil {
-			log.Printf("failed to cleanup temp dir: %v", cleanupErr)
-		}
-		return nil, fmt.Errorf("failed to start container: %w", err)
-	}
-
-	host, err := container.Host(ctx)
-	if err != nil {
-		if termErr := container.Terminate(ctx); termErr != nil {
-			log.Printf("failed to terminate container: %v", termErr)
-		}
-		if cleanupErr := os.RemoveAll(tmpDir); cleanupErr != nil {
-			log.Printf("failed to cleanup temp dir: %v", cleanupErr)
-		}
-		return nil, fmt.Errorf("failed to get container host: %w", err)
-	}
-
-	port, err := container.MappedPort(ctx, "22")
-	if err != nil {
-		if termErr := container.Terminate(ctx); termErr != nil {
-			log.Printf("failed to terminate container: %v", termErr)
-		}
-		if cleanupErr := os.RemoveAll(tmpDir); cleanupErr != nil {
-			log.Printf("failed to cleanup temp dir: %v", cleanupErr)
-		}
-		return nil, fmt.Errorf("failed to get mapped port: %w", err)
-	}
-
-	// Wait a bit for SSH to be fully ready
-	time.Sleep(2 * time.Second)
-
-	return &SSHContainer{
-		Container: container,
-		Host:      host,
-		Port:      port.Port(),
-		User:      "root",
-		KeyPath:   keyPath,
-		tmpDir:    tmpDir,
-	}, nil
 }

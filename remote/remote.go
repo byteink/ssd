@@ -57,13 +57,11 @@ var _ RemoteClient = (*Client)(nil)
 
 // Client handles remote operations via SSH
 type Client struct {
-	server        string
-	cfg           *config.Config
-	executor      CommandExecutor
-	findGitRoot   func(string) (string, error)
-	sshArgs       []string // Extra SSH args (e.g., ControlMaster options)
-	composeCache  string
-	composeCached bool
+	server      string
+	cfg         *config.Config
+	executor    CommandExecutor
+	findGitRoot func(string) (string, error)
+	sshArgs     []string // Extra SSH args (e.g., ControlMaster options)
 }
 
 // defaultGitRoot finds the git repository root for the given directory
@@ -190,21 +188,9 @@ func (c *Client) Rsync(ctx context.Context, localPath, remotePath string) error 
 	return c.executor.RunInteractive(ctx, "bash", "-c", pipeline)
 }
 
-// ReadManifest reads the current compose.yaml content from the remote server.
-// Returns empty string (no error) if the file does not exist.
-// Results are cached per Client instance; writes via CreateStack/UpdateManifest invalidate the cache.
+// ReadManifest fetches a fresh copy, including on the pre-write check.
 func (c *Client) ReadManifest(ctx context.Context) (string, error) {
-	if c.composeCached {
-		return c.composeCache, nil
-	}
-	composePath := filepath.Join(c.cfg.StackPath(), "compose.yaml")
-	output, err := c.SSH(ctx, fmt.Sprintf("cat %s 2>/dev/null || echo ''", shellescape.Quote(composePath)))
-	if err != nil {
-		return "", nil
-	}
-	c.composeCache = output
-	c.composeCached = true
-	return output, nil
+	return c.ReadStackManifest(ctx, "compose.yaml")
 }
 
 // ParseVersionFromContent extracts the version number from compose.yaml content
@@ -227,15 +213,12 @@ func ParseVersionFromContent(content, imageName string) (int, error) {
 }
 
 // GetCurrentVersion reads the current image version from compose.yaml on the server.
-// Reuses cached compose content from ReadManifest when available.
 func (c *Client) GetCurrentVersion(ctx context.Context) (int, error) {
 	content, err := c.ReadManifest(ctx)
 	if err != nil {
-		return 0, nil
+		return 0, err
 	}
-	project := filepath.Base(c.cfg.Stack)
-	imageName := fmt.Sprintf("ssd-%s-%s", project, c.cfg.Name)
-	return ParseVersionFromContent(content, imageName)
+	return ManifestVersion(content, "compose", c.cfg)
 }
 
 // BuildImage builds a Docker image on the remote server.
@@ -348,7 +331,6 @@ func (c *Client) UpdateManifest(ctx context.Context, version int) error {
 		return fmt.Errorf("failed to update compose.yaml: %w", err)
 	}
 
-	c.composeCached = false
 	return nil
 }
 
@@ -413,19 +395,7 @@ func (c *Client) MakeTempDir(ctx context.Context) (string, error) {
 
 // StackExists checks if the stack directory and compose.yaml exist on the remote server
 func (c *Client) StackExists(ctx context.Context) (bool, error) {
-	stackPath := c.cfg.StackPath()
-	composePath := filepath.Join(stackPath, "compose.yaml")
-
-	cmd := fmt.Sprintf("test -d %s && test -f %s && echo yes || echo no",
-		shellescape.Quote(stackPath),
-		shellescape.Quote(composePath))
-
-	output, err := c.SSH(ctx, cmd)
-	if err != nil {
-		return false, err
-	}
-
-	return strings.TrimSpace(output) == "yes", nil
+	return c.ManifestExists(ctx, "compose.yaml")
 }
 
 // IsServiceRunning checks if a service is running in the stack
@@ -440,12 +410,18 @@ func (c *Client) IsServiceRunning(ctx context.Context, serviceName string) (bool
 		return false, err
 	}
 
-	trimmed := strings.TrimSpace(output)
-	if trimmed == "" {
-		return false, nil
+	rows, err := decodeComposePS(strings.TrimSpace(output))
+	if err != nil {
+		return false, err
 	}
-
-	return strings.Contains(trimmed, `"State":"running"`), nil
+	running := false
+	for _, row := range rows {
+		if row.State == "" || row.Service != serviceName {
+			return false, fmt.Errorf("invalid Compose status for %s", serviceName)
+		}
+		running = running || row.State == "running"
+	}
+	return running, nil
 }
 
 // EnsureNetwork creates a Docker network if it doesn't exist (idempotent)
@@ -637,7 +613,6 @@ func (c *Client) CreateStack(ctx context.Context, composeContent string) error {
 		return fmt.Errorf("failed to move compose.yaml.tmp to compose.yaml: %w", err)
 	}
 
-	c.composeCached = false
 	return nil
 }
 
@@ -649,8 +624,11 @@ func (c *Client) PullImage(ctx context.Context, image string) error {
 
 // StartService starts a specific service in the stack
 func (c *Client) StartService(ctx context.Context, serviceName string) error {
+	if err := c.checkConditions(ctx); err != nil {
+		return err
+	}
 	stackPath := c.cfg.StackPath()
-	cmd := fmt.Sprintf("cd %s && docker compose up -d --force-recreate %s", shellescape.Quote(stackPath), shellescape.Quote(serviceName))
+	cmd := fmt.Sprintf("cd %s && docker compose up -d --no-deps --force-recreate %s", shellescape.Quote(stackPath), shellescape.Quote(serviceName))
 	return c.SSHInteractive(ctx, cmd)
 }
 
@@ -668,11 +646,17 @@ func (c *Client) ensureDockerRollout(ctx context.Context) error {
 // RolloutService performs a zero-downtime update using docker rollout.
 // Ensures the docker-rollout plugin is installed before attempting the rollout.
 func (c *Client) RolloutService(ctx context.Context, serviceName string) error {
+	if err := c.checkConditions(ctx); err != nil {
+		return err
+	}
 	if err := c.ensureDockerRollout(ctx); err != nil {
 		return fmt.Errorf("failed to ensure docker-rollout plugin: %w", err)
 	}
 	stackPath := c.cfg.StackPath()
 	cmd := fmt.Sprintf("cd %s && docker rollout %s", shellescape.Quote(stackPath), shellescape.Quote(serviceName))
+	if len(c.cfg.DependsOn) > 0 {
+		cmd = isolatedRollout(stackPath, serviceName)
+	}
 	return c.SSHInteractive(ctx, cmd)
 }
 
@@ -708,4 +692,20 @@ func (c *Client) CopyFiles(ctx context.Context, files map[string]string) error {
 	}
 
 	return nil
+}
+
+// docker-rollout invokes Compose up without --no-deps. Limit its view
+// with a temporary override and verify that Compose resolves only the target.
+func isolatedRollout(stack, service string) string {
+	override := fmt.Sprintf("services: {%q: {depends_on: !reset []}}", service)
+	return fmt.Sprintf(`set -eu
+cd %[1]s
+override=$(mktemp .ssd-rollout.XXXXXXXX)
+trap 'rm -f "$override"' EXIT
+printf '%%s\n' %[2]s > "$override"
+model=$(docker compose -f compose.yaml -f "$override" config --no-env-resolution %[3]s)
+services=$(printf '%%s\n' "$model" | docker compose -f - config --services)
+test "$services" = %[3]s || { echo "cannot isolate rollout dependencies" >&2; exit 1; }
+docker rollout -f compose.yaml -f "$override" %[3]s`,
+		shellescape.Quote(stack), shellescape.Quote(override), shellescape.Quote(service))
 }

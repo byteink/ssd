@@ -31,6 +31,7 @@ type composePS struct {
 	State      string `json:"State"`
 	Status     string `json:"Status"`
 	Health     string `json:"Health"`
+	ExitCode   *int   `json:"ExitCode"`
 	Image      string `json:"Image"`
 	Publishers []struct {
 		TargetPort    int `json:"TargetPort"`

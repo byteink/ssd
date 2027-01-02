@@ -50,13 +50,14 @@ func gitInitCommitE2E(t *testing.T, dir string) {
 }
 
 // setupE2EEnvironment starts the DinD sandbox, provisions it for the active
-// mode, and returns a ready single-service config plus a cleanup func.
-func setupE2EEnvironment(t *testing.T) (*testhelpers.SSHContainer, *config.Config, func()) {
+// mode, and returns a ready single-service config.
+func setupE2EEnvironment(t *testing.T) (*testhelpers.SSHContainer, *config.Config) {
 	t.Helper()
 	ctx := context.Background()
 
 	sandbox, err := testhelpers.StartSSHDockerContainer(ctx, t)
 	require.NoError(t, err, "failed to start dind sandbox")
+	t.Cleanup(func() { sandbox.Cleanup(ctx) })
 
 	// Side effect: writes ssh_config next to the key; newE2EClient reads it back.
 	_, err = sandbox.WriteSSHConfig("testserver")
@@ -80,6 +81,12 @@ func setupE2EEnvironment(t *testing.T) (*testhelpers.SSHContainer, *config.Confi
 		require.NoError(t, err, "provision step failed: %s", cmd)
 	}
 
+	if e2eFullMode() {
+		digest, err := sandbox.RunSSH("sha256sum /root/.docker/cli-plugins/docker-rollout")
+		require.NoError(t, err)
+		t.Logf("docker-rollout SHA-256 %s", strings.TrimSpace(digest))
+	}
+
 	// Stack root on the remote (sandbox user is root — no sudo needed).
 	_, err = sandbox.RunSSH("mkdir -p /stacks")
 	require.NoError(t, err)
@@ -100,7 +107,7 @@ func setupE2EEnvironment(t *testing.T) (*testhelpers.SSHContainer, *config.Confi
 	}
 	t.Logf("e2e mode: strategy=%s full=%v", strategy, e2eFullMode())
 
-	return sandbox, cfg, func() { sandbox.Cleanup(ctx) }
+	return sandbox, cfg
 }
 
 // newE2EClient wires a remote client that talks to the sandbox via its SSH config.
@@ -126,8 +133,7 @@ func TestE2E_FirstDeploy(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	sandbox, cfg, cleanup := setupE2EEnvironment(t)
-	defer cleanup()
+	sandbox, cfg := setupE2EEnvironment(t)
 	client := newE2EClient(t, sandbox, cfg)
 
 	out := deployE2E(t, cfg, client)
@@ -155,8 +161,7 @@ func TestE2E_UpgradeDeploy(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	sandbox, cfg, cleanup := setupE2EEnvironment(t)
-	defer cleanup()
+	sandbox, cfg := setupE2EEnvironment(t)
 	client := newE2EClient(t, sandbox, cfg)
 
 	// First deploy establishes version 1; second must increment to 2.
@@ -183,8 +188,7 @@ func TestE2E_VerifyContainerRunning(t *testing.T) {
 		t.Skip("skipping E2E test in short mode")
 	}
 
-	sandbox, cfg, cleanup := setupE2EEnvironment(t)
-	defer cleanup()
+	sandbox, cfg := setupE2EEnvironment(t)
 	client := newE2EClient(t, sandbox, cfg)
 
 	deployE2E(t, cfg, client)
@@ -205,8 +209,7 @@ func TestE2E_GetStatus(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	sandbox, cfg, cleanup := setupE2EEnvironment(t)
-	defer cleanup()
+	sandbox, cfg := setupE2EEnvironment(t)
 	client := newE2EClient(t, sandbox, cfg)
 
 	deployE2E(t, cfg, client)
@@ -244,8 +247,7 @@ func TestE2E_VersionIncrement(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	sandbox, cfg, cleanup := setupE2EEnvironment(t)
-	defer cleanup()
+	sandbox, cfg := setupE2EEnvironment(t)
 	client := newE2EClient(t, sandbox, cfg)
 
 	for expected := 1; expected <= 3; expected++ {
@@ -262,8 +264,7 @@ func TestE2E_RsyncExclusions(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	sandbox, cfg, cleanup := setupE2EEnvironment(t)
-	defer cleanup()
+	sandbox, cfg := setupE2EEnvironment(t)
 	client := newE2EClient(t, sandbox, cfg)
 
 	// git archive ships only tracked files. A tracked source file must arrive;
@@ -293,8 +294,7 @@ func TestE2E_DeploymentLocking(t *testing.T) {
 		t.Skip("skipping E2E test in short mode")
 	}
 
-	sandbox, cfg, cleanup := setupE2EEnvironment(t)
-	defer cleanup()
+	sandbox, cfg := setupE2EEnvironment(t)
 	client := newE2EClient(t, sandbox, cfg)
 
 	// Hold the stack lock, then start a deploy: it must stay blocked while the
@@ -341,8 +341,7 @@ func TestE2E_BuildArgsResolvedAndMasked(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	sandbox, cfg, cleanup := setupE2EEnvironment(t)
-	defer cleanup()
+	sandbox, cfg := setupE2EEnvironment(t)
 
 	require.NoError(t, os.WriteFile(filepath.Join(cfg.Context, "Dockerfile"), []byte(buildArgDockerfile), 0644))
 	gitInitCommitE2E(t, cfg.Context)
@@ -376,8 +375,7 @@ func TestE2E_BuildArgsMissingKeyAbortsDeploy(t *testing.T) {
 		t.Skip("skipping E2E test in short mode")
 	}
 
-	sandbox, cfg, cleanup := setupE2EEnvironment(t)
-	defer cleanup()
+	sandbox, cfg := setupE2EEnvironment(t)
 
 	require.NoError(t, os.WriteFile(filepath.Join(cfg.Context, "Dockerfile"), []byte(buildArgDockerfile), 0644))
 	gitInitCommitE2E(t, cfg.Context)
@@ -413,8 +411,7 @@ func TestE2E_BuildSecretsNeverEnterTheImage(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	sandbox, cfg, cleanup := setupE2EEnvironment(t)
-	defer cleanup()
+	sandbox, cfg := setupE2EEnvironment(t)
 
 	require.NoError(t, os.WriteFile(filepath.Join(cfg.Context, "Dockerfile"), []byte(buildSecretDockerfile), 0644))
 	gitInitCommitE2E(t, cfg.Context)
@@ -452,8 +449,7 @@ func TestE2E_BuildArgsDoLandInImageHistory(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	sandbox, cfg, cleanup := setupE2EEnvironment(t)
-	defer cleanup()
+	sandbox, cfg := setupE2EEnvironment(t)
 
 	dockerfile := "FROM alpine:latest\nARG APP_TOKEN\nRUN echo ok > /marker.txt\nCMD [\"sh\", \"-c\", \"sleep 3600\"]\n"
 	require.NoError(t, os.WriteFile(filepath.Join(cfg.Context, "Dockerfile"), []byte(dockerfile), 0644))
@@ -471,4 +467,96 @@ func TestE2E_BuildArgsDoLandInImageHistory(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, history, token,
 		"build args are recorded in image history — this is why build_secrets exists")
+}
+
+func TestE2E_TargetedDeployIsolation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping E2E test in short mode")
+	}
+	sandbox, backend := setupE2EEnvironment(t)
+	backend.Name = "backend"
+	deployE2E(t, backend, newE2EClient(t, sandbox, backend))
+
+	web := *backend
+	web.Name = "web"
+	web.DependsOn = config.Dependencies{{Name: "backend"}}
+	web.PreDeploy = []string{"echo pre >> hooks"}
+	web.PostDeploy = []string{"echo post >> hooks"}
+	backend.EnvFile = filepath.Join(t.TempDir(), "backend.env")
+	require.NoError(t, os.WriteFile(backend.EnvFile, []byte("DUMMY=changed\n"), 0600))
+	opts := &Options{AllServices: map[string]*config.Config{"web": &web, "backend": backend}}
+	client := newE2EClient(t, sandbox, &web)
+	inStack := func(cmd string) string {
+		t.Helper()
+		out, err := client.SSH(t.Context(), "cd /stacks/testapp && "+cmd)
+		require.NoError(t, err)
+		return strings.TrimSpace(out)
+	}
+
+	id := inStack("docker compose ps -q backend")
+	require.NotEmpty(t, id)
+	require.NoError(t, DeployWithClient(&web, client, opts))
+	assert.Equal(t, id, inStack("docker compose ps -q backend"))
+	assert.Equal(t, "changed", inStack("cut -d= -f2 backend.env"))
+	webID := inStack("docker compose ps -q web")
+	require.NotEmpty(t, webID)
+	assert.Equal(t, "ssd-testapp-web:1", inStack("docker inspect -f '{{.Config.Image}}' $(docker compose ps -q web)"))
+	require.NoError(t, os.WriteFile(backend.EnvFile, []byte("DUMMY=again\n"), 0600))
+	require.NoError(t, DeployWithClient(&web, client, opts))
+	require.NotEqual(t, webID, inStack("docker compose ps -q web"))
+	assert.Equal(t, "ssd-testapp-web:2", inStack("docker inspect -f '{{.Config.Image}}' $(docker compose ps -q web)"))
+	assert.Equal(t, id, inStack("docker compose ps -q backend"))
+	assert.Equal(t, "again", inStack("cut -d= -f2 backend.env"))
+	assert.Empty(t, inStack("find . -name '.ssd-rollout.*'"))
+	manifest := inStack("cat compose.yaml")
+	inStack("docker compose stop backend")
+	assert.ErrorContains(t, DeployWithClient(&web, client, opts), "dependency backend is not running")
+	assert.Empty(t, inStack("docker compose ps -q backend"))
+	assert.Equal(t, manifest, inStack("cat compose.yaml"))
+
+	inStack("docker compose start backend")
+	inStack("sed -i 's/ssd-testapp-backend:1/ssd-testapp-backend:1bad/' compose.yaml")
+	bad := inStack("cat compose.yaml")
+	require.Contains(t, bad, "ssd-testapp-backend:1bad")
+	assert.ErrorContains(t, DeployWithClient(&web, client, opts), "failed to preserve versions")
+	assert.Equal(t, bad, inStack("cat compose.yaml"))
+	events, err := os.ReadFile(filepath.Join(web.Context, "hooks"))
+	require.NoError(t, err)
+	assert.Equal(t, "pre\npost\npre\npost\npre\npre\n", string(events))
+}
+
+// Isolating a rollout must not bypass a health condition on a running dependency.
+func TestE2E_ConditionalDependency(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping E2E test in short mode")
+	}
+	sandbox, db := setupE2EEnvironment(t)
+	db.Name = "db"
+	db.HealthCheck = &config.HealthCheck{Cmd: "test -f /ready", Interval: "1s", Timeout: "1s", Retries: 1}
+	deployE2E(t, db, newE2EClient(t, sandbox, db))
+	web := *db
+	web.Name = "web"
+	web.HealthCheck = nil
+	web.DependsOn = config.Dependencies{{Name: "db", Condition: "service_healthy"}}
+	opts := &Options{AllServices: map[string]*config.Config{"web": &web, "db": db}}
+	client := newE2EClient(t, sandbox, &web)
+	run := func(cmd string) string {
+		t.Helper()
+		out, err := client.SSH(t.Context(), "cd /stacks/testapp && "+cmd)
+		require.NoError(t, err)
+		return strings.TrimSpace(out)
+	}
+	id := run("docker compose ps -q db")
+	require.NotEmpty(t, id)
+	health := func() string { return run("docker inspect -f '{{.State.Health.Status}}' " + id) }
+	require.Eventually(t, func() bool { return health() == "unhealthy" }, 15*time.Second, time.Second)
+	before := run("cat compose.yaml")
+	require.ErrorContains(t, DeployWithClient(&web, client, opts), "service_healthy")
+	assert.Equal(t, before, run("cat compose.yaml"))
+	assert.Equal(t, id, run("docker compose ps -q db"))
+	run("docker exec " + id + " touch /ready")
+	require.Eventually(t, func() bool { return health() == "healthy" }, 15*time.Second, time.Second)
+	require.NoError(t, DeployWithClient(&web, client, opts))
+	assert.NotEmpty(t, run("docker compose ps -q web"))
+	assert.Equal(t, id, run("docker compose ps -q db"))
 }

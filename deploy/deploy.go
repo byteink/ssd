@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -71,8 +72,8 @@ func OrderByDependsOn(services map[string]*config.Config) []string {
 }
 
 // TransitiveDeps returns the named services plus every service reachable
-// through depends_on edges, de-duplicated. A targeted deploy uses it to pull
-// in the dependencies a named service needs. Names absent from services are
+// through depends_on edges, de-duplicated. A targeted deploy uses it to check
+// dependencies outside the selected set. Names absent from services are
 // kept (so the caller can surface a bad name) but contribute no edges. The
 // seen-guard bounds the walk and makes cycles terminate. Order is
 // unspecified — callers that care should sort or OrderByDependsOn the result.
@@ -175,19 +176,35 @@ type Deployer interface {
 	SetOutput(stdout, stderr io.Writer)
 }
 
-// parseServiceVersions extracts current version numbers from manifest content
-func parseServiceVersions(content, stack string, services map[string]*config.Config) map[string]int {
+// Only newly added targets can lack an image. An unselected or already
+// built sibling must have a version in the freshly read manifest.
+func parseServiceVersions(content, rt string, cfg *config.Config, opts *Options, next int) (map[string]int, error) {
+	services := opts.AllServices
+	images, err := remote.ManifestImages(content, rt)
+	if err != nil {
+		return nil, err
+	}
 	versions := make(map[string]int, len(services))
-	project := filepath.Base(stack)
-	for name, svc := range services {
-		if svc.IsPrebuilt() {
+	project := filepath.Base(cfg.StackPath())
+	for _, name := range sortedKeys(services) {
+		if services[name].IsPrebuilt() {
 			continue
 		}
-		imageName := fmt.Sprintf("ssd-%s-%s", project, name)
-		v, _ := remote.ParseVersionFromContent(content, imageName)
+		image, found := images[name]
+		if !found && opts.canInitialize(name, cfg.Name, next) {
+			continue
+		}
+		v, err := remote.ImageVersion(image, fmt.Sprintf("ssd-%s-%s", project, name))
+		if err != nil {
+			return nil, err
+		}
 		versions[name] = v
 	}
-	return versions
+	if !cfg.IsPrebuilt() && versions[cfg.Name] != next-1 {
+		return nil, fmt.Errorf("version of %s changed during build", cfg.Name)
+	}
+	versions[cfg.Name] = next
+	return versions, nil
 }
 
 // TagCleaner is the narrow surface DeployWithClient needs for post-deploy
@@ -211,6 +228,8 @@ type Options struct {
 	// BuildOnly builds/pulls the image and updates the manifest but does not start the service.
 	// Used by deploy-all: build everything first, then start all services at once.
 	BuildOnly bool
+	// PendingBuilds lists explicitly selected services still to build in this batch.
+	PendingBuilds []string
 	// Runtime is the deployment runtime ("compose" or "k3s")
 	Runtime string
 	// TagCleaner, if set, is invoked after a successful rollout to prune
@@ -218,6 +237,27 @@ type Options struct {
 	// never fails because cleanup failed. Pre-built images and BuildOnly
 	// mode skip the hook entirely.
 	TagCleaner TagCleaner
+}
+
+func (opts *Options) runtimeName() string {
+	if opts == nil || opts.Runtime == "" {
+		return "compose"
+	}
+	return opts.Runtime
+}
+
+func (opts *Options) canInitialize(name, target string, next int) bool {
+	if name == target {
+		return next == 1
+	}
+	return opts != nil && opts.BuildOnly && slices.Contains(opts.PendingBuilds, name)
+}
+
+func (opts *Options) services(cfg *config.Config) map[string]*config.Config {
+	if opts != nil && len(opts.AllServices) > 0 {
+		return opts.AllServices
+	}
+	return map[string]*config.Config{cfg.Name: cfg}
 }
 
 // generateManifest calls the appropriate manifest generator based on runtime.
@@ -268,17 +308,12 @@ func reporterFromOpts(opts *Options) ui.Reporter {
 }
 
 // DeployWithClient performs a deployment with a custom client.
-//
-//nolint:gocyclo // orchestration step list; splitting hides the deploy flow
 func DeployWithClient(cfg *config.Config, client Deployer, opts *Options) error {
 	ctx := context.Background()
 
 	r := reporterFromOpts(opts)
 
-	rt := "compose"
-	if opts != nil && opts.Runtime != "" {
-		rt = opts.Runtime
-	}
+	rt := opts.runtimeName()
 
 	unlock, err := acquireLock(cfg.StackPath())
 	if err != nil {
@@ -288,34 +323,9 @@ func DeployWithClient(cfg *config.Config, client Deployer, opts *Options) error 
 
 	r.Header("Deploying %s → %s", cfg.Name, cfg.Server)
 
-	// Local pre-flight (pre_deploy hooks, then require_clean) runs before
-	// anything touches the server, so a failing hook or a dirty tree leaves
-	// the remote stack untouched. Pre-built services sync no context, so
-	// neither applies to them.
-	if !cfg.IsPrebuilt() {
-		if err := preflight(ctx, r, cfg); err != nil {
-			return err
-		}
-	}
-
-	stackExists, err := client.StackExists(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to check stack existence: %w", err)
-	}
-
-	if !stackExists {
-		if err := createStackStep(ctx, r, client, cfg, opts, rt); err != nil {
-			return err
-		}
-	}
-
-	if len(cfg.Files) > 0 {
-		s := r.Step("Copying config files")
-		if err := client.CopyFiles(ctx, cfg.Files); err != nil {
-			s.Fail(err)
-			return fmt.Errorf("failed to copy config files: %w", err)
-		}
-		s.Done()
+	buildOnly := opts != nil && opts.BuildOnly
+	if err := prepareStack(ctx, r, client, cfg, opts, rt, buildOnly); err != nil {
+		return err
 	}
 
 	currentVersion, err := client.GetCurrentVersion(ctx)
@@ -324,13 +334,6 @@ func DeployWithClient(cfg *config.Config, client Deployer, opts *Options) error 
 	}
 	newVersion := currentVersion + 1
 	r.Info("Version: %d → %d", currentVersion, newVersion)
-
-	buildOnly := opts != nil && opts.BuildOnly
-	if !buildOnly {
-		if err := dependenciesStep(ctx, r, client, cfg, opts); err != nil {
-			return err
-		}
-	}
 
 	tempDir, err := client.MakeTempDir(ctx)
 	if err != nil {
@@ -350,10 +353,11 @@ func DeployWithClient(cfg *config.Config, client Deployer, opts *Options) error 
 		return err
 	}
 
-	services := map[string]*config.Config{cfg.Name: cfg}
-	if opts != nil && len(opts.AllServices) > 0 {
-		services = opts.AllServices
-	}
+	return finishDeploy(ctx, r, client, cfg, opts, newVersion, buildOnly)
+}
+
+func finishDeploy(ctx context.Context, r ui.Reporter, client Deployer, cfg *config.Config, opts *Options, newVersion int, buildOnly bool) error {
+	services := opts.services(cfg)
 	if err := uploadEnvFiles(ctx, client, services); err != nil {
 		return err
 	}
@@ -383,11 +387,57 @@ func DeployWithClient(cfg *config.Config, client Deployer, opts *Options) error 
 	return nil
 }
 
+func prepareStack(ctx context.Context, r ui.Reporter, client Deployer, cfg *config.Config, opts *Options, rt string, buildOnly bool) error {
+	// Local pre-flight (pre_deploy hooks, then require_clean) runs before
+	// anything touches the server, so a failing hook or a dirty tree leaves
+	// the remote stack untouched. Pre-built services sync no context, so
+	// neither applies to them.
+	if !cfg.IsPrebuilt() {
+		if err := preflight(ctx, r, cfg); err != nil {
+			return err
+		}
+	}
+
+	if !buildOnly {
+		if err := dependenciesStep(ctx, r, client, cfg, opts); err != nil {
+			return err
+		}
+	}
+
+	stackExists, err := client.StackExists(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to check stack existence: %w", err)
+	}
+
+	if !stackExists {
+		if err := createStackStep(ctx, r, client, cfg, opts, rt); err != nil {
+			return err
+		}
+	}
+
+	if len(cfg.Files) > 0 {
+		s := r.Step("Copying config files")
+		if err := client.CopyFiles(ctx, cfg.Files); err != nil {
+			s.Fail(err)
+			return fmt.Errorf("failed to copy config files: %w", err)
+		}
+		s.Done()
+	}
+
+	return nil
+}
+
 func createStackStep(ctx context.Context, r ui.Reporter, client Deployer, cfg *config.Config, opts *Options, rt string) error {
 	s := r.Step("Creating stack (first deploy)")
-	services := map[string]*config.Config{cfg.Name: cfg}
-	if opts != nil && len(opts.AllServices) > 0 {
-		services = opts.AllServices
+	services := opts.services(cfg)
+
+	for _, name := range sortedKeys(services) {
+		if services[name].IsPrebuilt() || opts.canInitialize(name, cfg.Name, 1) {
+			continue
+		}
+		err := fmt.Errorf("missing %s: cannot determine image version for %s", manifestName(rt), name)
+		s.Fail(err)
+		return err
 	}
 
 	manifest := manifestName(rt)
@@ -447,55 +497,64 @@ func ensureNetworksLocked(ctx context.Context, client Deployer, services map[str
 }
 
 func dependenciesStep(ctx context.Context, r ui.Reporter, client Deployer, cfg *config.Config, opts *Options) error {
-	depNames := cfg.DependsOn.Names()
-	if len(depNames) == 0 {
+	deps := cfg.DependsOn.Names()
+	if len(deps) == 0 {
 		return nil
 	}
-	check := r.Step("Checking dependencies")
-	type pending struct {
-		name string
-		cfg  *config.Config
+	var services map[string]*config.Config
+	if opts != nil {
+		services = opts.AllServices
+		if len(services) == 0 {
+			services = opts.Dependencies
+		}
 	}
-	var toStart []pending
-	for _, dep := range depNames {
-		running, err := client.IsServiceRunning(ctx, dep)
-		if err != nil {
-			check.Fail(err)
-			return fmt.Errorf("failed to check if dependency %s is running: %w", dep, err)
-		}
-		if running {
-			check.Detail("%s: running", dep)
-			continue
-		}
-		check.Detail("%s: needs start", dep)
-		var depCfg *config.Config
-		if opts != nil && opts.Dependencies != nil {
-			depCfg = opts.Dependencies[dep]
-		}
-		toStart = append(toStart, pending{dep, depCfg})
+	check := r.Step("Checking dependencies")
+	if err := CheckDependencies(ctx, client, TransitiveDeps(deps, services), cfg.DependsOn, services); err != nil {
+		check.Fail(err)
+		return err
 	}
 	check.Done()
+	return nil
+}
 
-	for _, p := range toStart {
-		ds := r.Step("Starting " + p.name)
-		var pullErr, startErr error
-		err := withStreamedOutput(client, ds, nil, func() error {
-			if p.cfg != nil && p.cfg.IsPrebuilt() {
-				if pullErr = client.PullImage(ctx, p.cfg.Image); pullErr != nil {
-					return pullErr
-				}
-			}
-			startErr = client.StartService(ctx, p.name)
-			return startErr
-		})
-		if err != nil {
-			ds.Fail(err)
-			if pullErr != nil {
-				return fmt.Errorf("failed to pull image for dependency %s: %w", p.name, pullErr)
-			}
-			return fmt.Errorf("failed to start dependency %s: %w", p.name, startErr)
+// CheckDependencies preserves conditions on every edge, including a stricter
+// condition on a dependency shared by more than one selected service.
+func CheckDependencies(ctx context.Context, client Deployer, names []string, direct config.Dependencies, services map[string]*config.Config) error {
+	edges := slices.Clone(direct)
+	for _, name := range names {
+		if cfg := services[name]; cfg != nil {
+			edges = append(edges, cfg.DependsOn...)
 		}
-		ds.Done()
+	}
+	seen := make(map[config.Dependency]bool)
+	for _, dep := range edges {
+		if seen[dep] || !slices.Contains(names, dep.Name) {
+			continue
+		}
+		seen[dep] = true
+		if err := checkDependency(ctx, client, dep); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Compose conditions apply before a build and again at the point of start.
+// K3s uses its own pod-state probe.
+type conditionChecker interface {
+	CheckCondition(context.Context, config.Dependency) error
+}
+
+func checkDependency(ctx context.Context, client Deployer, dep config.Dependency) error {
+	if c, ok := client.(conditionChecker); ok && dep.Condition != "" && dep.Condition != "service_started" {
+		return c.CheckCondition(ctx, dep)
+	}
+	running, err := client.IsServiceRunning(ctx, dep.Name)
+	if err != nil {
+		return fmt.Errorf("failed to check if dependency %s is running: %w", dep.Name, err)
+	}
+	if !running {
+		return fmt.Errorf("dependency %s is not running; deploy it explicitly", dep.Name)
 	}
 	return nil
 }
@@ -580,9 +639,16 @@ func updateManifestStep(ctx context.Context, r ui.Reporter, client Deployer, cfg
 	manifest := manifestName(rt)
 	if opts != nil && len(opts.AllServices) > 0 {
 		s := r.Step(fmt.Sprintf("Updating %s", manifest))
-		existingManifest, _ := client.ReadManifest(ctx)
-		currentVersions := parseServiceVersions(existingManifest, cfg.StackPath(), opts.AllServices)
-		currentVersions[cfg.Name] = newVersion
+		existingManifest, err := client.ReadManifest(ctx)
+		if err != nil {
+			s.Fail(err)
+			return fmt.Errorf("failed to read %s: %w", manifest, err)
+		}
+		currentVersions, err := parseServiceVersions(existingManifest, rt, cfg, opts, newVersion)
+		if err != nil {
+			s.Fail(err)
+			return fmt.Errorf("failed to preserve versions in %s: %w", manifest, err)
+		}
 
 		newManifest, err := generateManifest(rt, opts.AllServices, cfg.StackPath(), currentVersions)
 		if err != nil {
@@ -675,10 +741,7 @@ func RollbackWithClient(cfg *config.Config, client Deployer, opts *Options) erro
 	}
 	defer unlock()
 
-	rt := "compose"
-	if opts != nil && opts.Runtime != "" {
-		rt = opts.Runtime
-	}
+	rt := opts.runtimeName()
 
 	// Check if this is a pre-built service
 	if cfg.IsPrebuilt() {

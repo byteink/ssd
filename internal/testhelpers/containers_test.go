@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/byteink/ssd/remote"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 )
 
 // SSHConfigExecutor must satisfy remote.CommandExecutor so it can be passed
@@ -69,5 +71,24 @@ func TestSSHConfigExecutorInjectsBashPipeline(t *testing.T) {
 	want := "ssh -F /tmp/ssh_config testserver"
 	if len(got) != 2 || !strings.Contains(got[1], want) {
 		t.Fatalf("bash pipeline not injected: got %v, want inner %q", got, want)
+	}
+}
+
+func TestDockerSandboxKeepsDaemonPrivate(t *testing.T) {
+	req := dockerSandboxRequest([]byte("fixture"))
+	if len(req.ExposedPorts) != 1 || req.ExposedPorts[0] != "22/tcp" {
+		t.Errorf("only SSH should be published, got %v", req.ExposedPorts)
+	}
+	host := &container.HostConfig{}
+	if req.HostConfigModifier == nil {
+		t.Fatal("expected explicit SSH loopback binding")
+	}
+	req.HostConfigModifier(host)
+	bindings := host.PortBindings[network.MustParsePort("22/tcp")]
+	if len(bindings) != 1 || !bindings[0].HostIP.IsLoopback() || !host.Privileged {
+		t.Errorf("expected privileged DinD with one local SSH binding, got %+v", bindings)
+	}
+	if strings.Join(req.Cmd, " ") != "dockerd --host=unix:///var/run/docker.sock" {
+		t.Errorf("nested dockerd must listen on its own socket only, got %v", req.Cmd)
 	}
 }

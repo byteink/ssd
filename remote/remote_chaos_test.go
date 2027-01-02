@@ -312,8 +312,6 @@ func TestChaos_MakeTempDirTimeout(t *testing.T) {
 }
 
 // TestChaos_GetCurrentVersionTimeout verifies version retrieval handles timeouts
-// Note: GetCurrentVersion intentionally returns (0, nil) on SSH errors to handle
-// the case where compose.yaml doesn't exist yet. Timeout errors are swallowed.
 func TestChaos_GetCurrentVersionTimeout(t *testing.T) {
 	cfg := newTestConfig()
 	chaosExec := NewChaosExecutor().WithTimeoutOnRun()
@@ -324,8 +322,7 @@ func TestChaos_GetCurrentVersionTimeout(t *testing.T) {
 
 	version, err := client.GetCurrentVersion(ctx)
 
-	// GetCurrentVersion returns (0, nil) on SSH errors by design
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "context deadline exceeded")
 	assert.Equal(t, 0, version)
 }
 

@@ -51,17 +51,25 @@ make test-all          # Unit + integration + full-fidelity e2e (release gate).
 - **Unit** (`./...`, no tags): pure-Go, mocked executors. CI required check.
 - **Integration** (`//go:build integration`): spins up real SSH / docker:dind
   containers via testcontainers and exercises `remote` against them (SSH,
-  rsync-over-`git archive`, docker build). CI required check.
+  rsync-over-`git archive`, docker build). SSH binds one ephemeral IPv4 loopback
+  port. CI required check.
 - **E2E** (`//go:build e2e`): runs the real `DeployWithClient` path against an
   **isolated docker-in-docker sandbox** — a privileged container running its
-  own Docker daemon plus sshd. ssd SSHes in and does real `docker build` /
-  `docker compose` / `docker rollout` entirely inside that container, so the
-  **host Docker is never touched** and everything dies with the sandbox.
+  own Docker daemon plus sshd. Host Docker runs the disposable sandbox, which
+  publishes SSH on one ephemeral IPv4 loopback port and uses a private Unix
+  socket for its Docker daemon.
   Two modes:
-  - **fast** (default, CI): recreate strategy, compose plugin only. ~4 min.
-  - **full-fidelity** (`SSD_E2E_FULL=1`, local pre-release): provisions
-    `docker-rollout` exactly as `ssd provision` does and drives the real
-    zero-downtime rollout deploy. This is the gate to run before tagging.
+  - **fast** (default, CI): recreate strategy, compose plugin only. Run
+    `make test-e2e` separately from `make test-all`.
+  - **full-fidelity** (`SSD_E2E_FULL=1`, local pre-release): provisions the real
+    `docker-rollout` plugin and logs its SHA-256. `make test-all` includes this
+    Compose rollout mode along with unit and integration tests.
+
+  `TestE2E_TargetedDeployIsolation` upgrades web while changing backend env,
+  verifies the replacement web and unchanged backend, hook order, a stopped
+  dependency and an invalid sibling tag. The CLI test using fake SSH is separate.
+  Real K3s verification is also separate from `make test-all` and runs in an
+  isolated environment.
 
 Test infrastructure lives in `internal/testhelpers/` (DinD/SSH containers,
 chaos executor, mocks, fixtures). The `SSHConfigExecutor` there must satisfy
@@ -87,7 +95,11 @@ goreleaser release --snapshot --clean   # Test release locally
 ## Project Structure
 
 ```
-├── main.go           # CLI entry point and commands
+├── main.go           # CLI entry point and deployment commands
+├── services.go       # Service, status, environment, and secret commands
+├── prune.go          # Prune command
+├── setup.go          # Provision, init, migration, skill, and completion commands
+├── help.go           # CLI help text
 ├── config/
 │   └── config.go     # ssd.yaml parsing and defaults
 ├── remote/
@@ -428,38 +440,33 @@ Configurable via `deploy.strategy` in ssd.yaml. Two strategies:
 - **recreate**: In-place replacement. Compose: `docker compose up --force-recreate`. K3s: K8s `Recreate` strategy.
 
 Strategy is set at root level and inherited by services. Per-service override supported.
-Deploy-all (`ssd deploy` with no args) builds all images first, then deploys
-each service using its configured strategy. Services start in **dependency
-order** (`deploy.OrderByDependsOn`, a stable topological sort of `depends_on`)
-so a dependency (e.g. a DB a readiness probe needs) is Ready before the
-dependent starts. Alphabetical order would start the dependent first and
-deadlock on its rollout deadline. Dangling `depends_on` names are ignored;
-services in a cycle are appended in alphabetical order so none are dropped.
+Deploy-all (`ssd deploy` with no args) builds all images first, then starts
+services in dependency order (`deploy.OrderByDependsOn`). Starting a service
+with the recreate strategy does not guarantee readiness before the next start.
+Dangling dependencies are ignored for ordering, and cycles are appended in
+alphabetical order.
 
-### Targeted deploy pulls in missing dependencies
+### Targeted deploy
 
-`deploy`, `up`, and `update` are aliases. A **targeted** deploy — one or more
-named services (`ssd update web,api`) — auto-includes each named service's
-transitive `depends_on` dependencies that are **not already running** on the
-server, so updating one service in a stack never fails because its DB was
-never brought up. `deploy.TransitiveDeps` computes the closure;
-`deployedServices` (reused by orphan detection) lists what's already deployed
-via `docker compose ps` / `kubectl get deploy -l managed-by=ssd`;
-`filterDeploySet` keeps every named service plus the not-yet-deployed deps.
-Dependencies already running are left untouched. Auto-included deps are
-printed before the deploy. A no-arg deploy already covers everything, so it
-skips this expansion (and runs orphan detection instead — a subset can't,
-since the un-deployed rest are intentional).
+`deploy`, `up`, and `update` are aliases. A targeted deploy such as
+`ssd update web,api` deploys only the named services. Required unselected
+`depends_on` dependencies must satisfy their conditions before targeted builds,
+including transitive dependencies. Compose rechecks explicit healthy and
+completed conditions at start for both strategies. Compose requires ordinary dependencies to be running,
+all containers on a `service_healthy` edge to be running and healthy, and exited
+containers on a `service_completed_successfully` edge to have an explicit zero
+exit code. Compose waits up to two minutes for starting health checks. K3s checks
+the Running phase. Missing dependencies or failed checks stop the deploy. Name
+dependencies explicitly or deploy all services to bring them up.
 
-**Manifest is always regenerated from the full config, not the deploy subset.**
-`updateManifestStep` rewrites the whole compose.yaml / manifests from
-`Options.AllServices`, so `deployMany` (and `deployService`) pass the complete
-service map via `loadAllServices` — only build/start is scoped to the subset.
-Passing just the subset would shrink the manifest to those services, dropping
-the rest and breaking any `depends_on` that points at an excluded service
-(`docker compose config` fails with exit 15). This was the v0.20.0 →
-v0.20.1 subset-deploy regression; `TestLoadAllServices_ReturnsFullConfig`
-guards it.
+Compose recreate uses `--no-deps`. Compose rollout uses a temporary override
+to remove the target dependency edges and verifies the resolved target before
+calling the rollout plugin.
+
+The manifest is regenerated from the full service config. If an existing
+manifest cannot be read, or an existing built sibling has no safe image version
+to preserve, the deploy stops. A first deploy can initialize the manifest.
+Configured environment files are still uploaded for all services.
 
 ## Conventions
 
@@ -941,7 +948,7 @@ web         exited             -       8        -
 - The PORTS column is dropped entirely when no service publishes a port (the
   norm on k3s, where traffic arrives through the Ingress) to keep the table
   narrow. Per row, ports are capped at two with a `+N` overflow marker.
-- Rendering is `renderStatus` in main.go (stdlib `text/tabwriter`) — the
+- Rendering is `renderStatus` in services.go (stdlib `text/tabwriter`) — the
   `ui.Reporter` machinery is for deploy progress and is not used here.
 
 ### Configuration
@@ -1003,7 +1010,7 @@ Secret and the namespace and wrap the remote stderr.
 
 `ssd secret list` prints **key names only**. `ListSecrets` still returns
 `KEY=VALUE` lines (`deploy/buildargs.go` resolves `${secret:}` from them);
-`secretKeys` in main.go drops the values before printing, and
+`secretKeys` in services.go drops the values before printing, and
 `noSecretsMessage` distinguishes "namespace absent (stack not deployed yet)"
 from "no secrets set" — the two need different actions from the operator.
 
@@ -1055,7 +1062,7 @@ services:
 - `0` disables auto cleanup on deploy (explicit opt-out)
 - Service-level value wins over root (even when 0)
 
-After every successful deploy, ssd prunes image tags older than the configured retention for that service. Tag cleanup is **warn-only** — it never fails a deploy. Pre-built images (`image:` field) are never pruned — ssd doesn't manage those tags.
+After every successful deploy, ssd prunes image tags older than the configured retention for that service. Tag cleanup is **warn-only** — it never fails a deploy. Automatic and manual tag cleanup skip deletion when the manifest cannot be read or its current version is nonpositive. Retention follows the disk manifest and does not establish the running pod image. Pre-built images (`image:` field) are never pruned — ssd doesn't manage those tags.
 
 Build cache threshold is hard-coded to **168h** (7 days). Recent cache stays warm; only cold layers are reclaimed.
 

@@ -148,21 +148,14 @@ func (c *Client) PullImage(ctx context.Context, image string) error {
 func (c *Client) GetCurrentVersion(ctx context.Context) (int, error) {
 	content, err := c.ReadManifest(ctx)
 	if err != nil {
-		return 0, nil
+		return 0, err
 	}
-	project := filepath.Base(c.cfg.Stack)
-	imageName := fmt.Sprintf("ssd-%s-%s", project, c.cfg.Name)
-	return remote.ParseVersionFromContent(content, imageName)
+	return remote.ManifestVersion(content, "k3s", c.cfg)
 }
 
 // ReadManifest reads the manifests.yaml from the remote server.
 func (c *Client) ReadManifest(ctx context.Context) (string, error) {
-	manifestPath := filepath.Join(c.cfg.StackPath(), "manifests.yaml")
-	output, err := c.SSH(ctx, fmt.Sprintf("cat %s 2>/dev/null || echo ''", shellescape.Quote(manifestPath)))
-	if err != nil {
-		return "", nil
-	}
-	return output, nil
+	return c.inner.ReadStackManifest(ctx, "manifests.yaml")
 }
 
 // UpdateManifest updates the image tag in manifests.yaml via sed.
@@ -182,18 +175,7 @@ func (c *Client) UpdateManifest(ctx context.Context, version int) error {
 
 // StackExists checks if the stack directory and manifests.yaml exist.
 func (c *Client) StackExists(ctx context.Context) (bool, error) {
-	stackPath := c.cfg.StackPath()
-	manifestPath := filepath.Join(stackPath, "manifests.yaml")
-
-	cmd := fmt.Sprintf("test -d %s && test -f %s && echo yes || echo no",
-		shellescape.Quote(stackPath),
-		shellescape.Quote(manifestPath))
-
-	output, err := c.SSH(ctx, cmd)
-	if err != nil {
-		return false, err
-	}
-	return strings.TrimSpace(output) == "yes", nil
+	return c.inner.ManifestExists(ctx, "manifests.yaml")
 }
 
 // CreateStack creates the stack directory and writes manifests.yaml atomically.
@@ -261,9 +243,15 @@ func (c *Client) IsServiceRunning(ctx context.Context, serviceName string) (bool
 
 	output, err := c.SSH(ctx, cmd)
 	if err != nil {
-		return false, nil
+		return false, err
 	}
-	return strings.TrimSpace(output) != "", nil
+	pods := strings.Fields(output)
+	for _, pod := range pods {
+		if !strings.HasPrefix(pod, "pod/"+serviceName+"-") {
+			return false, fmt.Errorf("unexpected pod status for %s", serviceName)
+		}
+	}
+	return len(pods) > 0, nil
 }
 
 // applyEnvConfigMap populates the {service}-env ConfigMap from the

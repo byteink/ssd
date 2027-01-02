@@ -9,7 +9,7 @@ argument-hint: "[command] [service] [args...]"
 ## Commands
 
 ```
-ssd deploy|up [service]       # Deploy all or one service (rsync, build, version bump, restart)
+ssd deploy|up|update [svc...] # Deploy named services, or all if omitted
 ssd down [service]            # Stop services (or all if omitted)
 ssd rm [service]              # Permanently remove services (or entire stack)
 ssd restart <service>         # Restart without rebuilding
@@ -139,6 +139,22 @@ services:
 
 Root-level `server`, `stack`, `deploy.strategy`, `require_clean`, `pre_deploy`, and `post_deploy` are inherited by all services.
 Traefik is only included when a service has `domain` or `domains` set. Services without domains can use `ports` for host access (Tailscale, Cloudflare tunnels).
+
+Targeted deploys use only the named services. Required unselected dependencies
+must satisfy their conditions before builds, including transitive dependencies.
+Compose rechecks explicit healthy and completed conditions at start for both
+strategies. Compose requires ordinary
+dependencies to be running, all containers on a `service_healthy` edge to be
+running and healthy, and exited containers on a `service_completed_successfully`
+edge to have an explicit zero exit code. Starting health checks can take up to two
+minutes. K3s checks the Running phase. If a dependency is missing or its check
+fails, name it explicitly or deploy all services to bring it up.
+Compose recreate uses `--no-deps`; rollout verifies an isolated temporary
+override before invoking the plugin. The full
+manifest is regenerated, and an unreadable existing manifest or an unsafe image
+version for an existing built sibling stops the deploy. A first deploy can
+initialize the manifest. Configured environment files are uploaded for all
+services.
 
 ## Workflow
 

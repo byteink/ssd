@@ -4,6 +4,9 @@ package remote
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -115,8 +118,11 @@ func (s *SSHIntegrationSuite) TestGetCurrentVersion_NoComposeFile() {
 	// Ensure no compose.yaml exists
 	_, _ = client.SSH(context.Background(), "rm -rf /tmp/stacks/testapp")
 
-	version, err := client.GetCurrentVersion(context.Background())
+	exists, err := client.StackExists(s.ctx)
 	require.NoError(s.T(), err)
+	require.False(s.T(), exists)
+	version, err := client.GetCurrentVersion(s.ctx)
+	require.Error(s.T(), err)
 	assert.Equal(s.T(), 0, version)
 }
 
@@ -129,7 +135,7 @@ func (s *SSHIntegrationSuite) TestGetCurrentVersion_WithComposeFile() {
 	require.NoError(s.T(), err)
 	_, err = client.SSH(context.Background(), `cat > /tmp/stacks/testapp/compose.yaml << 'EOF'
 services:
-  app:
+  testapp:
     image: ssd-testapp-testapp:7
     ports:
       - "8080:8080"
@@ -144,6 +150,23 @@ EOF`)
 	_, _ = client.SSH(context.Background(), "rm -rf /tmp/stacks/testapp")
 }
 
+func (s *SSHIntegrationSuite) TestManifestBecomesUnreadable() {
+	client := s.newClient()
+	_, err := client.SSH(s.ctx, "mkdir -p /tmp/stacks/testapp && echo 'services: {testapp: {image: ssd-testapp-testapp:4}}' > /tmp/stacks/testapp/compose.yaml")
+	require.NoError(s.T(), err)
+	v, err := client.GetCurrentVersion(s.ctx)
+	require.NoError(s.T(), err)
+	require.Equal(s.T(), 4, v)
+	s.T().Cleanup(func() {
+		_, err := client.SSH(s.ctx, "unlink /tmp/stacks/testapp/compose.yaml")
+		assert.NoError(s.T(), err)
+	})
+	_, err = client.SSH(s.ctx, "chmod 000 /tmp/stacks/testapp/compose.yaml")
+	require.NoError(s.T(), err)
+	_, err = client.ReadManifest(s.ctx)
+	require.Error(s.T(), err, "a stale cached copy must not mask a failed read")
+}
+
 func (s *SSHIntegrationSuite) TestUpdateManifest() {
 	client := s.newClient()
 
@@ -153,7 +176,7 @@ func (s *SSHIntegrationSuite) TestUpdateManifest() {
 	require.NoError(s.T(), err)
 	_, err = client.SSH(context.Background(), `cat > /tmp/stacks/testapp/compose.yaml << 'EOF'
 services:
-  app:
+  testapp:
     image: ssd-testapp-testapp:1
     ports:
       - "8080:8080"
@@ -222,4 +245,45 @@ func TestSSHIntegrationSuite(t *testing.T) {
 		t.Skip("Skipping integration tests in short mode")
 	}
 	suite.Run(t, new(SSHIntegrationSuite))
+}
+
+// Exercise real Compose resolution offline. Intercept the final plugin
+// invocation so the test never contacts a daemon or launches a container.
+func TestRolloutDependencyOverride(t *testing.T) {
+	dir := t.TempDir()
+	const manifest = `services:
+  backend:
+    image: ssd-test-backend:4
+  web:
+    image: ssd-test-web:9
+    env_file: ./web.env
+    depends_on:
+      backend: {condition: service_healthy}
+`
+	path := filepath.Join(dir, "compose.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(manifest), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "web.env"), []byte("VALUE=fixture\n"), 0600))
+	const guard = `
+docker() {
+  case "$1" in
+    compose) command docker "$@" ;;
+    rollout) shift; command docker compose "$1" "$2" "$3" "$4" config "$5" ;;
+    *) exit 97 ;;
+  esac
+}
+`
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", guard+isolatedRollout(dir, "web"))
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "DOCKER_HOST=unix://" + filepath.Join(dir, "absent.sock")}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	require.Contains(t, string(out), "ssd-test-web:9")
+	require.NotContains(t, string(out), "backend")
+	original, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, manifest, string(original))
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, file := range files {
+		require.False(t, strings.HasPrefix(file.Name(), ".ssd-rollout."))
+	}
 }

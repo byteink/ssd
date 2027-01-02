@@ -188,3 +188,28 @@ func TestK3sClient_BuildImage_WithBuildSecrets(t *testing.T) {
 	require.NoError(t, err)
 	mockExec.AssertExpectations(t)
 }
+
+func TestK3sUnknownRemoteStateFailsClosed(t *testing.T) {
+	cfg := &config.Config{Name: "web", Server: "srv", Stack: "/stacks/myapp"}
+	for _, tc := range []struct {
+		name, output string
+		err          error
+	}{
+		{"transport", "", context.DeadlineExceeded},
+		{"unexpected", "permission denied", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recordingExecutor{}
+			rec.On("Run", "ssh", mock.Anything).Return(tc.output, tc.err)
+			c := NewClientWithExecutor(cfg, rec)
+			_, err := c.GetCurrentVersion(t.Context())
+			require.Error(t, err)
+			require.Equal(t, "cat /stacks/myapp/manifests.yaml", rec.cmds[0])
+			_, err = c.StackExists(t.Context())
+			require.Error(t, err)
+			running, err := c.IsServiceRunning(t.Context(), "backend")
+			require.Error(t, err)
+			require.False(t, running)
+		})
+	}
+}

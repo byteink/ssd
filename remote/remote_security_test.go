@@ -31,7 +31,7 @@ func TestShellInjection_StackPathWithSpaces(t *testing.T) {
 		// Path should be quoted to handle spaces safely
 		return strings.Contains(cmd, "cat '/stacks/my app/compose.yaml'") ||
 			strings.Contains(cmd, `cat "/stacks/my app/compose.yaml"`)
-	})).Return("image: ssd-myapp:1", nil)
+	})).Return("services: {web: {image: app:1}}", nil)
 
 	_, err := client.GetCurrentVersion(context.Background())
 	require.NoError(t, err)
@@ -72,7 +72,7 @@ func TestShellInjection_StackPathWithSemicolon(t *testing.T) {
 		// Ensure the malicious command is not executed separately
 		isNotSeparateCommand := !strings.Contains(cmd, "cat '/stacks/app' ; rm -rf /")
 		return hasQuotedPath && isNotSeparateCommand
-	})).Return("", nil)
+	})).Return("services: {web: {image: app:1}}", nil)
 
 	_, err := client.GetCurrentVersion(context.Background())
 	require.NoError(t, err)
@@ -112,7 +112,7 @@ func TestShellInjection_StackPathWithBackticks(t *testing.T) {
 			strings.Contains(cmd, `"/stacks/app`+"`"+`whoami`+"`"+`"`)) &&
 			// Ensure it's not executed as a subshell
 			!strings.Contains(cmd, "cat /stacks/app$(whoami)")
-	})).Return("", nil)
+	})).Return("services: {web: {image: app:1}}", nil)
 
 	_, err := client.GetCurrentVersion(context.Background())
 	require.NoError(t, err)
@@ -140,7 +140,7 @@ func TestShellInjection_StackPathWithDollarSign(t *testing.T) {
 		return strings.Contains(cmd, "'/stacks/$HOME") ||
 			strings.Contains(cmd, `"/stacks/\$HOME`) ||
 			strings.Contains(cmd, `"/stacks/$HOME"`)
-	})).Return("", nil)
+	})).Return("services: {web: {image: app:1}}", nil)
 
 	_, err := client.GetCurrentVersion(context.Background())
 	require.NoError(t, err)
